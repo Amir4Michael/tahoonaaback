@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { LOANS_GIVEN_ACCUMULATOR, ADVANCES_RECEIVED_ACCUMULATOR, loansGivenFromArray, advancesReceivedFromArray } from './loanAggregation.js';
 import { AppError } from '../middleware/errorHandler.js';
 import { recordActivity } from './activityLog.service.js';
 import { recordAuditLog } from './auditLog.service.js';
@@ -70,6 +71,15 @@ function escapeRegex(str) {
  * `remove` refuse to delete a customer who appears in any transfer, since
  * that would orphan the record and silently erase (or invent) a debt.
  *
+ * Transfers can also involve suppliers: `transferFromField`/`transferToField`
+ * name the transfer-document fields that point at THIS kind of person
+ * (customer ids by default; supplier ids for a supplier) and `transferSign`
+ * is how a transfer moves this kind of person's raw `remaining` — +1 for a
+ * customer (`+ in - out`, unchanged), -1 for a supplier, whose raw figure is
+ * "we owe them" so debt moved ONTO a supplier lowers it (surfacing as
+ * `creditOwed` = the supplier owes the shop). `transferredIn`/`transferredOut`
+ * keep the same meaning for both: debt moved onto / off this person.
+ *
  * `LoanModel` (optional, Customer-only — CustomerLoan): unconditional cash
  * advances given to this customer (see CustomerLoan.js /
  * customerLoan.service.js) — added with a `+`, always increasing what they
@@ -87,7 +97,7 @@ function escapeRegex(str) {
  * every supplier opening balance. customer.service.js / supplier.service.js
  * each hardcode the correct value for their own entity type.
  */
-export function createPersonService({ Model, TransactionModel, refField, activityType, entityType, labels, PaymentModel, ReturnModel, PayoutModel, TransferModel, LoanModel, openingBalancePositiveDirection }) {
+export function createPersonService({ Model, TransactionModel, refField, activityType, entityType, labels, PaymentModel, ReturnModel, PayoutModel, TransferModel, transferFromField = 'fromCustomerId', transferToField = 'toCustomerId', transferSign = 1, LoanModel, openingBalancePositiveDirection }) {
   async function getTotals(personId) {
     const [result] = await TransactionModel.aggregate([
       { $match: { [refField]: new mongoose.Types.ObjectId(personId) } },
@@ -154,12 +164,12 @@ export function createPersonService({ Model, TransactionModel, refField, activit
     if (TransferModel) {
       const pid = new mongoose.Types.ObjectId(personId);
       const [transferResult] = await TransferModel.aggregate([
-        { $match: { $or: [{ fromCustomerId: pid }, { toCustomerId: pid }] } },
+        { $match: { $or: [{ [transferFromField]: pid }, { [transferToField]: pid }] } },
         {
           $group: {
             _id: null,
-            out: { $sum: { $cond: [{ $eq: ['$fromCustomerId', pid] }, '$amount', 0] } },
-            in: { $sum: { $cond: [{ $eq: ['$toCustomerId', pid] }, '$amount', 0] } },
+            out: { $sum: { $cond: [{ $eq: [`$${transferFromField}`, pid] }, '$amount', 0] } },
+            in: { $sum: { $cond: [{ $eq: [`$${transferToField}`, pid] }, '$amount', 0] } },
           },
         },
       ]);
@@ -167,7 +177,7 @@ export function createPersonService({ Model, TransactionModel, refField, activit
       const transferredIn = transferResult?.in || 0;
       if (transferredOut) base.transferredOut = transferredOut;
       if (transferredIn) base.transferredIn = transferredIn;
-      base.remaining += transferredIn - transferredOut;
+      base.remaining += transferSign * (transferredIn - transferredOut);
     }
 
     // Loans/advances given to the customer (Customer only — see
@@ -175,11 +185,18 @@ export function createPersonService({ Model, TransactionModel, refField, activit
     if (LoanModel) {
       const [loanResult] = await LoanModel.aggregate([
         { $match: { [refField]: new mongoose.Types.ObjectId(personId) } },
-        { $group: { _id: null, loaned: { $sum: '$amount' } } },
+        { $group: { _id: null, loaned: LOANS_GIVEN_ACCUMULATOR, received: ADVANCES_RECEIVED_ACCUMULATOR } },
       ]);
       const loansGiven = loanResult?.loaned || 0;
-      if (loansGiven) base.loansGiven = loansGiven;
-      base.remaining += loansGiven;
+      // Advances the customer paid us ahead (type 'from_customer'): reduce
+      // what they owe, past zero they become creditOwed. Kept out of
+      // `paid` (not a Sale payment) and exposed on their own.
+      const advancesReceived = loanResult?.received || 0;
+      // Always present (0 when none) — same shape as list() below, so the two
+      // never disagree about which fields exist.
+      base.loansGiven = loansGiven;
+      base.advancesReceived = advancesReceived;
+      base.remaining += loansGiven - advancesReceived;
     }
 
     // Opening balance (see Customer.js/Supplier.js) — folded in as a
@@ -301,7 +318,7 @@ export function createPersonService({ Model, TransactionModel, refField, activit
           $lookup: {
             from: TransferModel.collection.name,
             localField: '_id',
-            foreignField: 'fromCustomerId',
+            foreignField: transferFromField,
             as: '_transfersOut',
           },
         },
@@ -309,7 +326,7 @@ export function createPersonService({ Model, TransactionModel, refField, activit
           $lookup: {
             from: TransferModel.collection.name,
             localField: '_id',
-            foreignField: 'toCustomerId',
+            foreignField: transferToField,
             as: '_transfersIn',
           },
         },
@@ -332,7 +349,12 @@ export function createPersonService({ Model, TransactionModel, refField, activit
             as: '_loans',
           },
         },
-        { $addFields: { 'totals.loansGiven': { $sum: '$_loans.amount' } } },
+        {
+          $addFields: {
+            'totals.loansGiven': loansGivenFromArray('$_loans'),
+            'totals.advancesReceived': advancesReceivedFromArray('$_loans'),
+          },
+        },
       );
     }
 
@@ -388,14 +410,19 @@ export function createPersonService({ Model, TransactionModel, refField, activit
       },
     );
 
-    // Debt transfers between customers — same `- out + in` as getTotals.
+    // Debt transfers between customers/suppliers — same `sign * (in - out)` as getTotals.
     if (TransferModel) {
       itemsPipeline.push({
         $addFields: {
           'totals.remaining': {
             $add: [
               '$totals.remaining',
-              { $subtract: [{ $ifNull: ['$totals.transferredIn', 0] }, { $ifNull: ['$totals.transferredOut', 0] }] },
+              {
+                $multiply: [
+                  transferSign,
+                  { $subtract: [{ $ifNull: ['$totals.transferredIn', 0] }, { $ifNull: ['$totals.transferredOut', 0] }] },
+                ],
+              },
             ],
           },
         },
@@ -406,7 +433,12 @@ export function createPersonService({ Model, TransactionModel, refField, activit
     if (LoanModel) {
       itemsPipeline.push({
         $addFields: {
-          'totals.remaining': { $add: ['$totals.remaining', { $ifNull: ['$totals.loansGiven', 0] }] },
+          'totals.remaining': {
+            $subtract: [
+              { $add: ['$totals.remaining', { $ifNull: ['$totals.loansGiven', 0] }] },
+              { $ifNull: ['$totals.advancesReceived', 0] },
+            ],
+          },
         },
       });
     }
@@ -620,7 +652,7 @@ export function createPersonService({ Model, TransactionModel, refField, activit
     }
 
     if (TransferModel) {
-      const inTransfer = await TransferModel.exists({ $or: [{ fromCustomerId: id }, { toCustomerId: id }] });
+      const inTransfer = await TransferModel.exists({ $or: [{ [transferFromField]: id }, { [transferToField]: id }] });
       if (inTransfer) throw new AppError(labels.deleteBlocked, 409, { code: 'HAS_TRANSACTIONS' });
     }
 
